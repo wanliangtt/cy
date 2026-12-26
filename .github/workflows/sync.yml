@@ -43,12 +43,12 @@ jobs:
           git config user.name "gh-actions"
           git config user.email "actions@users.noreply.github.com"
 
-          # 覆盖 sources.json 与 mirror 目录
+          # 覆盖 sources.json + mirror/（单仓原文）
           cp -f "$GITHUB_WORKSPACE/dist/sources.json" ./sources.json
           mkdir -p mirror
-          cp -f "$GITHUB_WORKSPACE"/dist/mirror/*.json ./mirror/ 2>/dev/null || true
-          # 清掉本次没再生成的旧镜像（仅在本次确实有镜像产出时清理）
-          if ls "$GITHUB_WORKSPACE"/dist/mirror/*.json >/dev/null 2>&1; then
+          cp -f "$GITHUB_WORKSPACE/dist/mirror"/*.json ./mirror/ 2>/dev/null || true
+          # 清掉本次没再生成的旧镜像（仅在本次确实有产出时清理）
+          if ls "$GITHUB_WORKSPACE/dist/mirror"/*.json >/dev/null 2>&1; then
             for f in mirror/*.json; do
               [ -e "$f" ] || continue
               b=$(basename "$f")
