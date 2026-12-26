@@ -1,23 +1,25 @@
 # -*- coding: utf-8 -*-
-"""生成 TVbox 单仓（多线路列表）sources.json
+"""生成一份 TVbox 配置 sources.json，并按来源分块
 
-做两件事：
-1. 抓聚玩盒子单仓页（www.juwanhezi.com/jsonlist?type=one）
-2. 把 GitHub 上"更新很频繁"的几个 TVbox 配置整合进来：
-   - 单仓文件（含 sites）  -> 原文件镜像到本仓库 mirror/，列表写 Gitee 地址（国内直连）
-   - 多仓文件（只有 urls） -> 直接展开，把里面的接口地址并进列表
-     （多仓套多仓客户端会报"配置格式错误"，所以不直接放多仓文件本身）
+一句话：所有来源合并成**一个文件**，靠名字前缀区分来源块，例如
+  琉璃❤-星河·单仓400站 / 琉璃❤-肥猫·43站 / 琉璃❤-聚玩·刺桐娱乐
 
-输出：
-  dist/sources.json                 -> 最终列表 {"urls":[{"url","name"}]}
-  dist/mirror/<slug>.json           -> 从 GitHub 镜像下来的单仓配置原文
+为什么这么做（TVbox 的真实规则）：
+  urls 数组里每一项都会被客户端当成"单仓配置(含 sites)"去加载，
+  数组本身没有分区概念。所以
+  - 一份文件里想"分开写" -> 只能合并平铺 + 名字带来源前缀（本脚本的做法）
+  - 多仓里再放多仓（嵌套） -> 客户端会报"配置格式错误"，所以多仓一律展开成单仓条目
+
+产物：
+  dist/sources.json        全部线路，按来源分块（单文件，一个地址导入）
+  dist/mirror/*.json       GitHub 上的单仓配置原文（列表指向它，国内直连）
 
 用法：
-  python3 build_sources.py                        # 只用 GitHub 拉取
-  python3 build_sources.py --existing /tmp/gitee  # 带上已 clone 的 Gitee 仓库，
-                                                  # 下载失败时沿用旧镜像，不丢线路
+  python3 build_sources.py
+  python3 build_sources.py --existing /tmp/gitee   # 下载失败时沿用旧镜像
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -25,7 +27,7 @@ import shutil
 import ssl
 import time
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 # ---------- 1. 聚玩盒子 ----------
 JUWAN = "https://www.juwanhezi.com/jsonlist?type=one"
@@ -42,37 +44,48 @@ PAT = re.compile(
     re.S,
 )
 
-# ---------- 2. GitHub 高频更新源 ----------
-# repo: owner/repo   branch: 分支   path: 仓库内路径   name: TVbox 里显示的名字
-# 换源只改这张表，脚本和 workflow 都不用动
+# ---------- 2. 来源表 ----------
+# kind  single = 单仓文件，镜像原文后作为 1 条线路
+# kind  multi  = 多仓文件，展开成多条单仓线路
+# short = 名字里显示的来源块前缀
 GH_SOURCES = [
-    {"repo": "xingheyewang/tvbox-config", "branch": "main",
-     "path": "output/single.json", "name": "星河单仓400站"},
-    {"repo": "NavyL/tv-sub", "branch": "main",
-     "path": "output/feimao.json", "name": "肥猫43站"},
-    {"repo": "NavyL/tv-sub", "branch": "main",
-     "path": "output/fantaiying.json", "name": "饭太硬"},
-    {"repo": "172137385/tvbox-config", "branch": "main",
-     "path": "yingshicang.json", "name": "影视仓"},
-    {"repo": "wxjy1125-star/tvbox", "branch": "main",
-     "path": "tvbox.json", "name": "tvbox精简"},
-    # 多仓文件：里面的接口地址会被逐个展开并进列表
-    {"repo": "xingheyewang/tvbox-config", "branch": "main",
-     "path": "output/multi.json", "name": "星河多仓"},
+    {"kind": "single", "short": "星河", "name": "单仓400站",
+     "repo": "xingheyewang/tvbox-config", "branch": "main", "path": "output/single.json"},
+    {"kind": "multi", "short": "星河", "name": "多仓76线",
+     "repo": "xingheyewang/tvbox-config", "branch": "main", "path": "output/multi.json"},
+    {"kind": "single", "short": "肥猫", "name": "43站",
+     "repo": "NavyL/tv-sub", "branch": "main", "path": "output/feimao.json"},
+    {"kind": "single", "short": "饭太硬", "name": "全量",
+     "repo": "NavyL/tv-sub", "branch": "main", "path": "output/fantaiying.json"},
+    {"kind": "multi", "short": "NavyL", "name": "多仓",
+     "repo": "NavyL/tv-sub", "branch": "main", "path": "multi.json"},
+    {"kind": "single", "short": "影视仓", "name": "精简",
+     "repo": "172137385/tvbox-config", "branch": "main", "path": "yingshicang.json"},
+    {"kind": "single", "short": "精简", "name": "tvbox",
+     "repo": "wxjy1125-star/tvbox", "branch": "main", "path": "tvbox.json"},
 ]
+
+JUWAN_GROUP = "聚玩"
+
+# 名字分块的先后顺序（没列到的排在最后）
+GROUP_ORDER = ["星河", "肥猫", "饭太硬", "影视仓", "精简", "NavyL", JUWAN_GROUP]
 
 # Gitee 上的存放位置（本仓库 wl-tao/js，默认分支 master）
 GITEE_RAW = "https://raw.giteeusercontent.com/wl-tao/js/raw/master"
 MIRROR_DIR = "mirror"
 DIST = "dist"
 PREFIX = "琉璃❤-"
-MAX_BYTES = 2 * 1024 * 1024     # 单个镜像文件上限 2MB
-MAX_ITEMS = 200                 # 总线路数上限，防止哪天炸成几百条
+MAX_BYTES = 2 * 1024 * 1024
+MAX_ITEMS = 300
 
-# 这些域名国内基本取不到，展开多仓时直接跳过
-BAD_HOSTS = ("raw.githubusercontent.com", "objects.githubusercontent.com")
+# GitHub 直链（国内取不到）-> 必须镜像后改写地址
+GH_DIRECT = ("raw.githubusercontent.com", "objects.githubusercontent.com",
+             "gist.githubusercontent.com", "cdn.jsdelivr.net", "github.com")
+# GitHub 加速代理（国内能连）-> 原样保留
+PROXY_HOSTS = ("gh-proxy.com", "ghproxy.cn", "github.moeyy.xyz", "gh.jasonzeng.dev",
+               "ghproxy.net", "ghfast.top", "hub.gitmirror.com", "gh.llkk.cc")
 
-UA = {"User-Agent": "Mozilla/5.0 (compatible; tvbox-source-mirror/1.0)"}
+UA = {"User-Agent": "Mozilla/5.0 (compatible; tvbox-source-mirror/1.2)"}
 
 
 def get(url, tries=2, timeout=30):
@@ -90,6 +103,21 @@ def get(url, tries=2, timeout=30):
             if i < tries:
                 time.sleep(2 * i)
     raise RuntimeError(str(last))
+
+
+def load_json(raw):
+    if not raw or len(raw) > MAX_BYTES:
+        return None
+    try:
+        d = json.loads(raw.decode("utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return None
+    return d if isinstance(d, dict) and ("sites" in d or "urls" in d) else None
+
+
+def gname(grp, nm):
+    """名字统一成 前缀 + 来源块 + 名称，例如 琉璃❤-星河·单仓400站"""
+    return f"{PREFIX}{grp}·{nm}"
 
 
 # ---------------- 聚玩盒子 ----------------
@@ -115,96 +143,152 @@ def juwan_urls():
         if not it["ok"] or it["url"] in seen:
             continue
         seen.add(it["url"])
-        out.append({"url": it["url"], "name": PREFIX + it["name"]})
+        out.append({"url": it["url"], "name": gname(JUWAN_GROUP, it["name"])})
     print(f"[juwan] 页面 {len(items)} 条 -> 导出 {len(out)} 条")
     return out
 
 
-# ---------------- GitHub ----------------
+# ---------------- GitHub 取文件 ----------------
 def slug_of(src):
     flat = src["path"].replace("/", "-").replace(".json", "")
     return f'{src["repo"].split("/")[0]}__{flat}.json'
 
 
-def bad(u):
-    return any(h in u for h in BAD_HOSTS)
-
-
-def to_items(data, src, slug):
-    """把一份配置变成列表条目"""
-    if "sites" in data:                      # 单仓：镜像后指向 Gitee
-        return [{"url": f"{GITEE_RAW}/{MIRROR_DIR}/{slug}", "name": PREFIX + src["name"]}], "单仓"
-    if "urls" in data:                       # 多仓：展开成多条
-        out = []
-        for u in data["urls"]:
-            if not isinstance(u, dict):
-                continue
-            link = (u.get("url") or "").strip()
-            if not link or bad(link):
-                continue
-            nm = (u.get("name") or link).strip()[:16]
-            out.append({"url": link, "name": PREFIX + nm})
-        return out, f"多仓展开{len(out)}条"
-    return [], "不是 TVbox 配置"
-
-
-def handle_gh(src, existing):
-    slug = slug_of(src)
-    dst = os.path.join(DIST, MIRROR_DIR, slug)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-
+def fetch_source(src):
     cands = [
         f'https://raw.githubusercontent.com/{src["repo"]}/{src["branch"]}/{quote(src["path"], safe="/")}',
         f'https://cdn.jsdelivr.net/gh/{src["repo"]}@{src["branch"]}/{quote(src["path"], safe="/")}',
     ]
-
-    data, raw, tag = None, None, ""
     for url in cands:
         try:
             raw = get(url)
         except Exception as e:  # noqa: BLE001
             print(f'[gh] {src["repo"]}/{src["path"]} 取不到：{e}')
             continue
-        if len(raw) > MAX_BYTES:
-            print(f'[gh] {src["repo"]}/{src["path"]} 超过 2MB，跳过')
-            break
-        try:
-            data = json.loads(raw.decode("utf-8-sig"))
-        except Exception as e:  # noqa: BLE001
-            print(f'[gh] {src["repo"]}/{src["path"]} 不是合法 JSON（{e}），跳过')
-            break
-        tag = "下载"
-        break
+        data = load_json(raw)
+        if data:
+            return raw, data, "下载"
+        print(f'[gh] {src["repo"]}/{src["path"]} 不是有效 TVbox 配置')
+    return None, None, "失败"
 
-    # 下载失败 -> 用 Gitee 上的旧镜像
+
+def fetch_config(url):
+    """取任意配置，jsdelivr 失败换 raw 再试"""
+    cands = [url]
+    m = re.match(r"https?://cdn\.jsdelivr\.net/gh/([^@]+)@([^/]+)/(.+)", url)
+    if m:
+        cands.append(f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{m.group(3)}")
+    for u in cands:
+        try:
+            raw = get(u, tries=1)
+        except Exception:  # noqa: BLE001
+            continue
+        data = load_json(raw)
+        if data:
+            return raw, data
+    return None, None
+
+
+def save_mirror(raw, url):
+    name = f"m-{hashlib.md5(url.encode()).hexdigest()[:10]}.json"
+    dst = os.path.join(DIST, MIRROR_DIR, name)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(raw)
+    return f"{GITEE_RAW}/{MIRROR_DIR}/{name}"
+
+
+# ---------------- 单仓 ----------------
+def handle_single(src, existing):
+    slug = slug_of(src)
+    raw, data, tag = fetch_source(src)
     if data is None and existing:
         old = os.path.join(existing, MIRROR_DIR, slug)
         if os.path.exists(old):
-            try:
-                raw = open(old, "rb").read()
-                data = json.loads(raw.decode("utf-8-sig"))
+            raw = open(old, "rb").read()
+            data = load_json(raw)
+            if data:
                 tag = "沿用旧镜像"
                 print(f'[gh] {src["repo"]}/{src["path"]} 下载失败，沿用 Gitee 旧镜像')
-            except Exception:  # noqa: BLE001
-                data = None
-    if data is None:
-        print(f'[gh] {src["repo"]}/{src["path"]} 无可用数据，本次不加入')
-        return [], "失败"
+    if not data or "sites" not in data:
+        print(f'[gh] {src["repo"]}/{src["path"]} 无可用单仓数据，本次不加入')
+        return []
 
-    items, kind = to_items(data, src, slug)
-    if not items:
-        print(f'[gh] {src["repo"]}/{src["path"]} {kind}，跳过')
-        return [], "跳过"
+    dst = os.path.join(DIST, MIRROR_DIR, slug)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "wb") as f:
+        f.write(raw)
+    print(f'[gh] {src["repo"]}/{src["path"]} [{tag}] 单仓 {len(raw) // 1024}KB/'
+          f'{len(data["sites"])} 站 -> {MIRROR_DIR}/{slug}')
+    return [{"url": f"{GITEE_RAW}/{MIRROR_DIR}/{slug}",
+             "name": gname(src["short"], src["name"])}]
 
-    # 单仓才需要把文件镜像到 Gitee
-    if "sites" in data:
-        with open(dst, "wb") as f:
-            f.write(raw)
 
-    n = len(data.get("sites") or data.get("urls") or [])
-    print(f'[gh] {src["repo"]}/{src["path"]} [{tag}] {kind} '
-          f'(原文 {len(raw) // 1024}KB/{n} 项) -> {len(items)} 条')
-    return items, "OK"
+# ---------------- 多仓：展开成单仓条目 ----------------
+def expand_urls(data, grp, depth=0, max_depth=1):
+    items, stat = [], {"kept": 0, "mirrored": 0, "flattened": 0, "dropped": 0}
+    for u in data.get("urls") or []:
+        if not isinstance(u, dict):
+            continue
+        link = (u.get("url") or "").strip()
+        if not link.startswith("http"):
+            stat["dropped"] += 1
+            continue
+        nm = (u.get("name") or link).strip()[:16]
+        host = (urlparse(link).hostname or "").lower()
+        is_gh = host in GH_DIRECT or host.endswith(".githubusercontent.com")
+
+        if not is_gh:
+            items.append({"url": link, "name": gname(grp, nm)})
+            stat["kept"] += 1
+            continue
+
+        raw, inner = fetch_config(link)
+        if inner and "sites" in inner:                        # 单仓 -> 镜像改写
+            items.append({"url": save_mirror(raw, link), "name": gname(grp, nm)})
+            stat["mirrored"] += 1
+        elif inner and "urls" in inner and depth < max_depth:  # 内嵌多仓 -> 展开一层
+            sub, s2 = expand_urls(inner, grp, depth + 1, max_depth)
+            items.extend(sub)
+            for k in stat:
+                stat[k] += s2[k]
+            stat["flattened"] += 1
+            print(f'[gh]   展开内嵌多仓「{nm}」{len(sub)} 条')
+        else:
+            stat["dropped"] += 1
+            print(f'[gh]   丢弃（取不到或仍是多仓）：{nm} {link[:66]}')
+    return items, stat
+
+
+def handle_multi(src, existing):
+    slug = slug_of(src)
+    raw, data, tag = fetch_source(src)
+    if data is None and existing:
+        old = os.path.join(existing, MIRROR_DIR, slug)
+        if os.path.exists(old):
+            raw = open(old, "rb").read()
+            data = load_json(raw)
+            if data:
+                tag = "沿用旧镜像"
+                print(f'[gh] {src["repo"]}/{src["path"]} 下载失败，沿用 Gitee 旧数据')
+        # 兼容上一版把多仓存在 multi/ 目录里的情况
+        old2 = os.path.join(existing, "multi", slug)
+        if data is None and os.path.exists(old2):
+            raw = open(old2, "rb").read()
+            data = load_json(raw)
+            if data:
+                tag = "沿用旧数据"
+                print(f'[gh] {src["repo"]}/{src["path"]} 下载失败，沿用 Gitee multi/ 旧数据')
+
+    if not data or "urls" not in data:
+        print(f'[gh] {src["repo"]}/{src["path"]} 无可用多仓数据，本次不加入')
+        return []
+
+    items, stat = expand_urls(data, src["short"])
+    print(f'[gh] {src["repo"]}/{src["path"]} [{tag}] 多仓展开 -> {len(items)} 条 '
+          f'(原样 {stat["kept"]}、镜像改写 {stat["mirrored"]}、'
+          f'展开内嵌 {stat["flattened"]}、丢弃 {stat["dropped"]})')
+    return items
 
 
 def main():
@@ -216,28 +300,30 @@ def main():
         shutil.rmtree(DIST)
     os.makedirs(os.path.join(DIST, MIRROR_DIR), exist_ok=True)
 
-    gh_single, gh_expand, ok, fail = [], [], 0, 0
+    blocks, ok, fail = [], 0, 0
     for src in GH_SOURCES:
-        items, state = handle_gh(src, args.existing)
-        if state != "OK":
-            fail += 1
-            continue
-        ok += 1
-        if len(items) == 1 and MIRROR_DIR in items[0]["url"]:
-            gh_single.extend(items)      # 单仓镜像：排最前，最实用
+        fn = handle_single if src.get("kind") == "single" else handle_multi
+        got = fn(src, args.existing)
+        if got:
+            ok += 1
+            blocks.append((src["short"], got))
         else:
-            gh_expand.extend(items)      # 多仓展开：垫后
+            fail += 1
+    blocks.append((JUWAN_GROUP, juwan_urls()))
 
-    # 顺序：GitHub 单仓镜像 -> 聚玩盒子 -> 多仓展开
-    urls = gh_single + juwan_urls() + gh_expand
+    # 按来源块顺序平铺，同一来源的线路连在一起
+    order = {g: i for i, g in enumerate(GROUP_ORDER)}
+    blocks.sort(key=lambda b: order.get(b[0], 99))
 
-    # 全局按 url 去重，保持顺序
     seen, final = set(), []
-    for u in urls:
-        if u["url"] in seen:
-            continue
-        seen.add(u["url"])
-        final.append(u)
+    for _, items in blocks:
+        for u in items:
+            if u["url"] in seen:
+                continue
+            seen.add(u["url"])
+            final.append(u)
+            if len(final) >= MAX_ITEMS:
+                break
         if len(final) >= MAX_ITEMS:
             break
 
@@ -249,7 +335,12 @@ def main():
         json.dump({"urls": final}, f, ensure_ascii=False, indent=2)
         f.write("\n")
 
-    print(f"[done] 合计 {len(final)} 条线路 | GitHub 源 成功{ok} 跳过/失败{fail} -> {out}")
+    stat = {}
+    for u in final:
+        key = u["name"][len(PREFIX):].split("·")[0] if u["name"].startswith(PREFIX) and "·" in u["name"] else "其他"
+        stat[key] = stat.get(key, 0) + 1
+    print(f"[done] 合计 {len(final)} 条（一个文件，按来源分块）| 源 成功{ok} 失败{fail}")
+    print("       分块: " + "、".join(f"{k} {v}" for k, v in stat.items()))
 
 
 if __name__ == "__main__":
