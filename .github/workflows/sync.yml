@@ -8,37 +8,73 @@ on:
     - cron: '30 12 * * *'   # 北京 20:30 兜底 2
   workflow_dispatch:          # 也可以在网页上手动点一次
 
+# 允许 workflow 往本仓库提交心跳文件
+permissions:
+  contents: write
+
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: 抓取并生成 sources.json
-        run: |
-          python3 -V
-          python3 fetch_jh.py
-          ls -l sources.json
-          echo "----- 预览前 20 行 -----"
-          head -20 sources.json
-
-      - name: 推送到 Gitee
+      - name: 先把 Gitee 仓库 clone 下来（用于失败时沿用旧镜像）
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
           set -e
           git clone --depth 1 "https://oauth2:${GITEE_TOKEN}@gitee.com/wl-tao/Js.git" /tmp/gitee
-          cp sources.json /tmp/gitee/sources.json
+
+      - name: 抓聚玩盒子 + 镜像 GitHub 高频源
+        run: |
+          python3 -V
+          python3 build_sources.py --existing /tmp/gitee
+          echo "----- 产物 -----"
+          find dist -type f | sort
+          echo "----- 前 20 行 -----"
+          head -20 dist/sources.json
+
+      - name: 提交并推送到 Gitee
+        run: |
+          set -e
           cd /tmp/gitee
           git config user.name "gh-actions"
           git config user.email "actions@users.noreply.github.com"
-          git add sources.json
+
+          # 覆盖 sources.json 与 mirror 目录
+          cp -f "$GITHUB_WORKSPACE/dist/sources.json" ./sources.json
+          mkdir -p mirror
+          cp -f "$GITHUB_WORKSPACE"/dist/mirror/*.json ./mirror/ 2>/dev/null || true
+          # 清掉本次没再生成的旧镜像（仅在本次确实有镜像产出时清理）
+          if ls "$GITHUB_WORKSPACE"/dist/mirror/*.json >/dev/null 2>&1; then
+            for f in mirror/*.json; do
+              [ -e "$f" ] || continue
+              b=$(basename "$f")
+              [ -f "$GITHUB_WORKSPACE/dist/mirror/$b" ] || rm -f "$f"
+            done
+          fi
+
+          git add -A sources.json mirror
           if git diff --cached --quiet; then
             echo "内容没变化，跳过提交"
           else
-            git commit -m "auto: update sources.json $(date -u +%F_%H:%M)"
+            git commit -m "auto: update sources $(date -u +%F_%H:%M)"
             git push origin HEAD:master
             echo "已推送到 Gitee"
+          fi
+
+      - name: 心跳（防止 60 天无活动被 GitHub 暂停定时）
+        run: |
+          # 只有在 .heartbeat 超过 20 天没更新时才提交，避免每天刷 3 条无用提交
+          if [ ! -f .heartbeat ] || [ -n "$(find .heartbeat -mtime +20 2>/dev/null)" ]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
+            git config user.name "gh-actions"
+            git config user.email "actions@users.noreply.github.com"
+            git add .heartbeat
+            git commit -m "chore: heartbeat $(date -u +%F)" || echo "no change"
+            git push || echo "心跳提交失败，不影响抓取"
+          else
+            echo "心跳未过期，跳过"
           fi
