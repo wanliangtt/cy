@@ -26,6 +26,7 @@ import re
 import shutil
 import ssl
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import quote, urlparse
 
@@ -45,30 +46,39 @@ PAT = re.compile(
 )
 
 # ---------- 2. 来源表 ----------
-# kind  single = 单仓文件，镜像原文后作为 1 条线路
-# kind  multi  = 多仓文件，展开成多条单仓线路
+# 只收「单仓」配置（自己带 sites，点进去直接是站点列表）
+# kind  single = 单仓，镜像原文后作为 1 条线路
+# kind  multi  = 多仓，展开成多条（默认不用，展开后太多且大半失效）
 # short = 名字里显示的来源块前缀
 GH_SOURCES = [
-    {"kind": "single", "short": "星河", "name": "单仓400站",
+    {"kind": "single", "short": "星河", "name": "400站",
      "repo": "xingheyewang/tvbox-config", "branch": "main", "path": "output/single.json"},
-    {"kind": "multi", "short": "星河", "name": "多仓76线",
-     "repo": "xingheyewang/tvbox-config", "branch": "main", "path": "output/multi.json"},
     {"kind": "single", "short": "肥猫", "name": "43站",
      "repo": "NavyL/tv-sub", "branch": "main", "path": "output/feimao.json"},
     {"kind": "single", "short": "饭太硬", "name": "全量",
      "repo": "NavyL/tv-sub", "branch": "main", "path": "output/fantaiying.json"},
-    {"kind": "multi", "short": "NavyL", "name": "多仓",
-     "repo": "NavyL/tv-sub", "branch": "main", "path": "multi.json"},
     {"kind": "single", "short": "影视仓", "name": "精简",
      "repo": "172137385/tvbox-config", "branch": "main", "path": "yingshicang.json"},
     {"kind": "single", "short": "精简", "name": "tvbox",
      "repo": "wxjy1125-star/tvbox", "branch": "main", "path": "tvbox.json"},
+
+    # qist 的配置依赖同目录的 jar/js（相对路径），整套搬不现实 -> 用代理地址当基址
+    {"kind": "single", "short": "Qist", "name": "222站", "via": "proxy",
+     "repo": "qist/tvbox", "branch": "master", "path": "js.json"},
+    {"kind": "single", "short": "Qist", "name": "电视155站", "via": "proxy",
+     "repo": "qist/tvbox", "branch": "master", "path": "dianshi.json"},
+
+    # —— 需要时再把下面两行注释打开，会把多仓展开成一堆线路（很多是死链）——
+    # {"kind": "multi", "short": "星河", "name": "多仓76线",
+    #  "repo": "xingheyewang/tvbox-config", "branch": "main", "path": "output/multi.json"},
+    # {"kind": "multi", "short": "NavyL", "name": "多仓",
+    #  "repo": "NavyL/tv-sub", "branch": "main", "path": "multi.json"},
 ]
 
 JUWAN_GROUP = "聚玩"
 
 # 名字分块的先后顺序（没列到的排在最后）
-GROUP_ORDER = ["星河", "肥猫", "饭太硬", "影视仓", "精简", "NavyL", JUWAN_GROUP]
+GROUP_ORDER = ["星河", "Qist", "肥猫", "饭太硬", "影视仓", "精简", "NavyL", JUWAN_GROUP]
 
 # Gitee 上的存放位置（本仓库 wl-tao/js，默认分支 master）
 GITEE_RAW = "https://raw.giteeusercontent.com/wl-tao/js/raw/master"
@@ -103,6 +113,22 @@ def get(url, tries=2, timeout=30):
             if i < tries:
                 time.sleep(2 * i)
     raise RuntimeError(str(last))
+
+
+def http_status(url, timeout=20):
+    """看这个地址在 Gitee 上到底能不能下载（403/451 = 被内容审核拦了，客户端会打不开）"""
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        req = urllib.request.Request(url, headers=UA)
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            r.read(64)
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 def load_json(raw):
@@ -199,9 +225,31 @@ def save_mirror(raw, url):
 
 
 # ---------------- 单仓 ----------------
+def proxy_url(src):
+    """gh-proxy 包裹的 GitHub 直链；相对路径（./jar/... ./js/...）会跟着解析到代理下，实测可取"""
+    raw = f'https://raw.githubusercontent.com/{src["repo"]}/{src["branch"]}/{quote(src["path"], safe="/")}'
+    return "https://gh-proxy.com/" + raw
+
+
 def handle_single(src, existing):
     slug = slug_of(src)
     raw, data, tag = fetch_source(src)
+
+    # via=proxy：配置里依赖同目录的 jar/js（相对路径），整套搬过来不现实，
+    # 直接把 gh-proxy 地址作为基址，客户端解析 ./jar/xxx.jar 时会自动带上代理前缀
+    if src.get("via") == "proxy":
+        if not data or "sites" not in data:
+            print(f'[gh] {src["repo"]}/{src["path"]} 不是有效单仓，跳过')
+            return []
+        rel = [k for k in ("spider",) if str(data.get(k, "")).startswith("./")]
+        for s in data.get("sites") or []:
+            for k in ("api", "ext", "jar"):
+                if str(s.get(k, "")).startswith("./"):
+                    rel.append(k)
+        print(f'[gh] {src["repo"]}/{src["path"]} 用代理地址（相对路径字段 {len(rel)} 处）'
+              f' {len(data["sites"])} 站')
+        return [{"url": proxy_url(src), "name": gname(src["short"], src["name"])}]
+
     if data is None and existing:
         old = os.path.join(existing, MIRROR_DIR, slug)
         if os.path.exists(old):
@@ -220,8 +268,14 @@ def handle_single(src, existing):
         f.write(raw)
     print(f'[gh] {src["repo"]}/{src["path"]} [{tag}] 单仓 {len(raw) // 1024}KB/'
           f'{len(data["sites"])} 站 -> {MIRROR_DIR}/{slug}')
-    return [{"url": f"{GITEE_RAW}/{MIRROR_DIR}/{slug}",
-             "name": gname(src["short"], src["name"])}]
+
+    url = f"{GITEE_RAW}/{MIRROR_DIR}/{slug}"
+    # Gitee 会拦部分影视源：文件在仓库里但 raw 返回 403/451，客户端点开会失败
+    st = http_status(url)
+    if st in (403, 451):
+        print(f'[gh]    Gitee raw 返回 {st}（内容拦截），改用 gh-proxy 代理地址')
+        return [{"url": proxy_url(src), "name": gname(src["short"], src["name"])}]
+    return [{"url": url, "name": gname(src["short"], src["name"])}]
 
 
 # ---------------- 多仓：展开成单仓条目 ----------------
