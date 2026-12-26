@@ -1,15 +1,23 @@
 # -*- coding: utf-8 -*-
-"""抓取聚玩盒子数据源列表 -> sources.json
-- 失败自动重试 2 次（共 3 次尝试）
+"""抓取聚玩盒子单仓数据源列表 -> sources.json（TVbox 标准 jsonlist 格式）
+
+输出格式（与 TVbox 的 urls 单仓完全一致）：
+{
+  "urls": [
+    {"url": "https://xxx.json", "name": "琉璃❤-小盒子4K"},
+    ...
+  ]
+}
+
+- 失败自动重试（共 3 次尝试）
 - 解析到 0 条直接非零退出，不覆盖已有文件
+- 同一地址重复出现的条目只保留第一条（避免列表里重复）
 - 原子写入，避免写一半留下坏 json
 """
-import datetime
 import json
 import os
 import re
 import ssl
-import sys
 import time
 import urllib.request
 
@@ -21,6 +29,13 @@ HEAD = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 OUT = "sources.json"
+
+# 名字前缀（想要别的就改这里，填空字符串 "" 表示不加前缀）
+PREFIX = "琉璃❤-"
+# 只保留状态正常的（data-status=0）；改成 False 则异常线路也一起导出
+ONLY_OK = True
+# 同一个 url 出现多次时去重
+DEDUPE = True
 
 PAT = re.compile(
     r'col-form-label">(?P<name>[^<]*)</label>.*?value="(?P<api>[^"]+)".*?'
@@ -56,12 +71,29 @@ def parse(html):
     for m in PAT.finditer(html):
         items.append({
             "name": m.group("name").strip(),
-            "api": m.group("api").strip(),
+            "url": m.group("api").strip(),
             "status": int(m.group("status")),
             "speed_ms": int(m.group("speed")),
             "checked_at": m.group("time").strip(),
         })
     return items
+
+
+def build(items):
+    # 正常的排前面，再按响应速度升序
+    items.sort(key=lambda x: (x["status"] != 0, x["speed_ms"]))
+
+    urls, seen = [], set()
+    for it in items:
+        if ONLY_OK and it["status"] != 0:
+            continue
+        url = it["url"]
+        if DEDUPE:
+            if url in seen:
+                continue
+            seen.add(url)
+        urls.append({"url": url, "name": PREFIX + it["name"]})
+    return urls
 
 
 def main():
@@ -70,31 +102,19 @@ def main():
     if not items:
         raise SystemExit("[fail] 解析到 0 条，站点可能改版，本次不覆盖旧文件")
 
-    for it in items:
-        it["ok"] = it["status"] == 0
-    # 正常的排前面，再按响应速度升序
-    items.sort(key=lambda x: (not x["ok"], x["speed_ms"]))
-
-    out = {
-        "updated": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "source": URL,
-        "count": len(items),
-        "ok_count": sum(1 for i in items if i["ok"]),
-        "sites": [
-            {"key": f"src{i + 1}", "name": it["name"], "api": it["api"]}
-            for i, it in enumerate(items)
-        ],
-        "raw": items,
-    }
+    urls = build(items)
+    if not urls:
+        raise SystemExit("[fail] 过滤后 0 条，本次不覆盖旧文件")
 
     tmp = OUT + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=2)
+        json.dump({"urls": urls}, f, ensure_ascii=False, indent=2)
+        f.write("\n")
     os.replace(tmp, OUT)
 
-    print(f"条目数: {len(items)} | 正常: {out['ok_count']} | 已写入 {OUT}")
-    for it in items[:5]:
-        print(f"  {it['name']} -> {it['api']} ({it['speed_ms']}ms)")
+    print(f"页面条目: {len(items)} | 导出: {len(urls)} | 已写入 {OUT}")
+    for u in urls[:5]:
+        print(f"  {u['name']} -> {u['url']}")
 
 
 if __name__ == "__main__":
